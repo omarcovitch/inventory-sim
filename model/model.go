@@ -83,6 +83,9 @@ type Volume struct {
 	LastUtilizationAt time.Time `store:"last_utilization_at"`
 	UsedGiB           int       `store:"used_gib"`
 
+	// DiscoveryHash fingerprints the fields discovery last wrote.
+	DiscoveryHash string `store:"discovery_hash"`
+
 	CreatedAt time.Time `store:"created_at"`
 	UpdatedAt time.Time `store:"updated_at"`
 	Rev       int64     `store:"rev"`
@@ -94,8 +97,10 @@ type Connection struct {
 	Instance     string    `store:"id"`
 	ConnectionID string    `store:"connection_id"`
 	ConnectedAt  time.Time `store:"connected_at"`
-	UpdatedAt    time.Time `store:"updated_at"`
-	Rev          int64     `store:"rev"`
+	// Closed marks a connection that has ended.
+	Closed    bool      `store:"closed"`
+	UpdatedAt time.Time `store:"updated_at"`
+	Rev       int64     `store:"rev"`
 }
 
 // AccountConfig is an account's settings, keyed by (Account, Account).
