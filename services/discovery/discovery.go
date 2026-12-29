@@ -325,13 +325,15 @@ func (d *Discovery) connectedInstances(ctx context.Context, account string) (map
 	after := ""
 	for {
 		conns, next, err := d.connections.Find(ctx, store.Query{
-			Where: []store.Cond{store.Eq("account", account)}, Fields: []string{"id"}, Limit: 1000, After: after,
+			Where: []store.Cond{store.Eq("account", account)}, Fields: []string{"id", "closed"}, Limit: 1000, After: after,
 		})
 		if err != nil {
 			return nil, err
 		}
 		for _, conn := range conns {
-			out[conn.Instance] = true
+			if !conn.Closed {
+				out[conn.Instance] = true
+			}
 		}
 		if next == "" {
 			return out, nil

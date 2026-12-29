@@ -97,8 +97,10 @@ type Connection struct {
 	Instance     string    `store:"id"`
 	ConnectionID string    `store:"connection_id"`
 	ConnectedAt  time.Time `store:"connected_at"`
-	UpdatedAt    time.Time `store:"updated_at"`
-	Rev          int64     `store:"rev"`
+	// Closed marks a connection that has ended.
+	Closed    bool      `store:"closed"`
+	UpdatedAt time.Time `store:"updated_at"`
+	Rev       int64     `store:"rev"`
 }
 
 // AccountConfig is an account's settings, keyed by (Account, Account).

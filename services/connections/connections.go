@@ -55,22 +55,44 @@ func (c *Connections) Run(ctx context.Context) error {
 }
 
 func (c *Connections) handle(ctx context.Context, ev model.ConnectionEvent) error {
-	switch ev.Kind {
-	case "connect":
-		if _, err := c.conns.Put(ctx, model.Connection{Account: ev.Account, Instance: ev.Instance, ConnectionID: ev.ConnectionID, ConnectedAt: ev.At}); err != nil {
-			return err
-		}
-		return c.flip(ctx, ev.Account, ev.Instance, model.StatusUnmonitored, model.StatusMonitored)
-	case "disconnect":
-		if _, err := c.conns.Delete(ctx, ev.Account, ev.Instance); err != nil {
-			return err
-		}
-		// Agents reconnect within seconds, and events are not ordered: a
-		// volume its agent reported on in the last two minutes keeps its
-		// status, so a reconnect does not flap it.
-		return c.flip(ctx, ev.Account, ev.Instance, model.StatusMonitored, model.StatusUnmonitored, rt.Now(ctx).Add(-2*time.Minute))
+	if ev.Kind != "connect" && ev.Kind != "disconnect" {
+		return nil
 	}
-	return nil
+	old, found, err := c.conns.Get(ctx, ev.Account, ev.Instance)
+	if err != nil {
+		return err
+	}
+	closed := ev.Kind == "disconnect"
+	if found && !applies(old, ev) {
+		// Stale or repeated. A redelivery may still owe the volumes their
+		// move, so make the one the record calls for.
+		closed = old.Closed
+	} else {
+		cond := store.Missing("rev")
+		if found {
+			cond = store.Eq("rev", old.Rev)
+		}
+		// A disconnect leaves a closed record, so that a connect arriving
+		// after it is recognised as late. Losing a race redelivers the event.
+		if _, err := c.conns.Put(ctx, model.Connection{Account: ev.Account, Instance: ev.Instance,
+			ConnectionID: ev.ConnectionID, ConnectedAt: ev.At, Closed: closed}, cond); err != nil {
+			return err
+		}
+	}
+	if !closed {
+		return c.flip(ctx, ev.Account, ev.Instance, model.StatusUnmonitored, model.StatusMonitored)
+	}
+	// Agents reconnect within seconds: a volume its agent reported on in the
+	// last two minutes keeps its status, so a reconnect does not flap it.
+	return c.flip(ctx, ev.Account, ev.Instance, model.StatusMonitored, model.StatusUnmonitored, rt.Now(ctx).Add(-2*time.Minute))
+}
+
+// applies reports whether ev is newer than what the record says.
+func applies(old model.Connection, ev model.ConnectionEvent) bool {
+	if old.ConnectionID == ev.ConnectionID {
+		return ev.Kind == "disconnect" && !old.Closed // a connection closes once
+	}
+	return ev.At.After(old.ConnectedAt)
 }
 
 // flip moves the instance's volumes in status from to status to, except
@@ -86,8 +108,10 @@ func (c *Connections) flip(ctx context.Context, account, instance string, from, 
 			if v.Status != from || (len(since) > 0 && v.LastUtilizationAt.After(since[0])) {
 				continue
 			}
-			v.Status = to
-			if _, err := c.volumes.Put(ctx, v); err != nil {
+			// Only the status, and only if nobody has changed it meanwhile.
+			if _, err := c.volumes.Update(ctx, account, v.ID, store.Update{
+				Set: store.Fields{"status": to}, If: []store.Cond{store.Eq("status", from)},
+			}); err != nil {
 				return err
 			}
 		}

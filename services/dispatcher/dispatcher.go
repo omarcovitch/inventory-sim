@@ -101,20 +101,24 @@ func (d *Dispatcher) handle(ctx context.Context, req model.ActionRequest) error 
 		log.Info("instance busy; retrying later", "attempt", req.Attempt)
 		return queue.Send(ctx, model.Actions, queue.Entry{Body: body, Delay: time.Minute})
 	}
-	if _, connected, err := d.connections.Get(ctx, req.Account, vol.AttachedTo); err != nil {
+	if conn, found, err := d.connections.Get(ctx, req.Account, vol.AttachedTo); err != nil {
 		return err
-	} else if !connected {
+	} else if !found || conn.Closed {
 		log.Info("agent not connected; dropping")
 		return nil
 	}
 
 	prevStatus, prevAction := vol.Status, vol.ActionID
-	vol.Status = model.StatusMigrating
-	vol.Progress = 0
-	vol.ActionID = req.ActionID
-	vol.ActionAt = rt.Now(ctx)
-	if vol, err = d.volumes.Put(ctx, vol); err != nil {
+	res, err := d.volumes.Update(ctx, req.Account, vol.ID, store.Update{
+		Set: store.Fields{"status": model.StatusMigrating, "progress": 0, "action_id": req.ActionID, "action_at": rt.Now(ctx)},
+		If:  []store.Cond{store.Eq("status", want)},
+	})
+	if err != nil {
 		return err
+	}
+	if !res.Matched {
+		log.Info("volume changed meanwhile; dropping")
+		return nil
 	}
 
 	body, _ := json.Marshal(model.Command{ActionID: req.ActionID, Kind: req.Kind, VolumeID: req.VolumeID,
@@ -125,9 +129,10 @@ func (d *Dispatcher) handle(ctx context.Context, req model.ActionRequest) error 
 		return nil
 	}
 	// The agent did not take it: undo the mark so the volume can be picked again.
-	vol.Status = prevStatus
-	vol.ActionID = prevAction
-	if _, uerr := d.volumes.Put(ctx, vol); uerr != nil {
+	if _, uerr := d.volumes.Update(ctx, req.Account, vol.ID, store.Update{
+		Set: store.Fields{"status": prevStatus, "action_id": prevAction},
+		If:  []store.Cond{store.Eq("status", model.StatusMigrating), store.Eq("action_id", req.ActionID)},
+	}); uerr != nil {
 		return uerr
 	}
 	if errors.Is(err, agentapi.ErrGone) {

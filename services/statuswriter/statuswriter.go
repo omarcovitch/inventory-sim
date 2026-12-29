@@ -66,10 +66,17 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 		log.Info("no such volume; dropping")
 		return nil
 	}
-	if rep.At.Before(vol.ActionAt) {
+	// A report on the volume's own action is current whatever the agent's
+	// clock says.
+	if rep.ActionID != vol.ActionID && rep.At.Before(vol.ActionAt) {
 		log.Info("report older than the volume's action; dropping")
 		return nil
 	}
+	if vol.Status == model.StatusManaged && vol.ArrayID == rep.ActionID && rep.State != model.ReportSucceeded {
+		log.Info("action already succeeded; dropping")
+		return nil
+	}
+	readAction := vol.ActionID
 	// Record the members as soon as the agent reports them, once.
 	for _, id := range rep.Members {
 		member := model.Volume{Account: rep.Account, ID: id, Region: vol.Region, AttachedTo: vol.AttachedTo,
@@ -106,8 +113,19 @@ func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
 		log.Warn("unknown report state; dropping")
 		return nil
 	}
-	if _, err := w.volumes.Put(ctx, vol); err != nil {
+	// Only the fields the action flow owns, and only if no other action has
+	// taken the volume since it was read.
+	res, err := w.volumes.Update(ctx, rep.Account, vol.ID, store.Update{
+		Set: store.Fields{"status": vol.Status, "progress": vol.Progress, "action_id": vol.ActionID,
+			"array_id": vol.ArrayID, "members": vol.Members, "size_gib": vol.SizeGiB,
+			"iops": vol.IOPS, "throughput": vol.Throughput},
+		If: []store.Cond{store.Eq("action_id", readAction)},
+	})
+	if err != nil {
 		return err
+	}
+	if !res.Matched {
+		return errors.New("volume's action changed while applying the report")
 	}
 	if rep.State != model.ReportSucceeded {
 		return nil
