@@ -83,6 +83,9 @@ type Volume struct {
 	LastUtilizationAt time.Time `store:"last_utilization_at"`
 	UsedGiB           int       `store:"used_gib"`
 
+	// DiscoveryHash fingerprints the fields discovery last wrote.
+	DiscoveryHash string `store:"discovery_hash"`
+
 	CreatedAt time.Time `store:"created_at"`
 	UpdatedAt time.Time `store:"updated_at"`
 	Rev       int64     `store:"rev"`
