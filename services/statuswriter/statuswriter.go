@@ -1,0 +1,135 @@
+// Package statuswriter records what agents report about the actions they
+// run: progress, success, failure.
+//
+// When an action succeeds, the volume is managed by the action's array:
+// it records the array and its totals, retires the members of the array it
+// replaced, which the agent deletes, and asks discovery to refresh the
+// volume.
+package statuswriter
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"inventory/infra/queue"
+	"inventory/infra/rt"
+	"inventory/infra/store"
+	"inventory/model"
+)
+
+// StatusWriter is one replica.
+type StatusWriter struct {
+	volumes *store.Collection[model.Volume]
+}
+
+// New returns a replica.
+func New() rt.Runner {
+	return &StatusWriter{volumes: store.Open[model.Volume](model.Volumes)}
+}
+
+// Run takes agent reports until the simulation ends.
+func (w *StatusWriter) Run(ctx context.Context) error {
+	for {
+		msgs, err := queue.Receive(ctx, model.AgentReports, 10, 20*time.Second)
+		if err != nil {
+			rt.Log(ctx).Warn("receive failed", "err", err)
+			_ = rt.Sleep(ctx, time.Second)
+			continue
+		}
+		for _, m := range msgs {
+			var rep model.Report
+			if err := json.Unmarshal(m.Body, &rep); err != nil {
+				rt.Log(ctx).Error("bad report", "err", err)
+				_ = queue.Delete(ctx, model.AgentReports, m.Receipt)
+				continue
+			}
+			if err := w.handle(ctx, rep); err != nil {
+				rt.Log(ctx).Error("report failed", "volume", rep.VolumeID, "err", err)
+				continue
+			}
+			if err := queue.Delete(ctx, model.AgentReports, m.Receipt); err != nil {
+				rt.Log(ctx).Warn("delete failed", "err", err)
+			}
+		}
+	}
+}
+
+func (w *StatusWriter) handle(ctx context.Context, rep model.Report) error {
+	log := rt.Log(ctx).With("action", rep.ActionID, "volume", rep.VolumeID, "state", rep.State)
+	vol, found, err := w.volumes.Get(ctx, rep.Account, rep.VolumeID)
+	if err != nil {
+		return err
+	}
+	if !found {
+		log.Info("no such volume; dropping")
+		return nil
+	}
+	if rep.At.Before(vol.ActionAt) {
+		log.Info("report older than the volume's action; dropping")
+		return nil
+	}
+	// Record the members as soon as the agent reports them, once.
+	for _, id := range rep.Members {
+		member := model.Volume{Account: rep.Account, ID: id, Region: vol.Region, AttachedTo: vol.AttachedTo,
+			InstanceType: vol.InstanceType, Status: model.StatusMember, SourceID: vol.ID, ArrayID: rep.ActionID}
+		if _, err := w.volumes.Put(ctx, member, store.Missing("rev")); err != nil && !errors.Is(err, store.ErrConditionFailed) {
+			return err
+		}
+	}
+	switch rep.State {
+	case model.ReportRunning:
+		vol.Status = model.StatusMigrating
+		vol.Progress = rep.Progress
+	case model.ReportSucceeded:
+		vol.Status = model.StatusManaged
+		vol.Progress = 100
+		vol.ArrayID = rep.ActionID
+		vol.Members = len(rep.Members)
+		vol.SizeGiB, vol.IOPS, vol.Throughput = rep.SizeGiB, rep.IOPS, rep.Throughput
+		if err := w.retire(ctx, vol); err != nil {
+			return err
+		}
+	case model.ReportFailed, model.ReportRejected, model.ReportPending:
+		// The volume goes back to what it was; the optimizer asks again.
+		log.Info("action did not run", "reason", rep.Reason)
+		vol.Progress = 0
+		if vol.ArrayID != "" {
+			vol.Status = model.StatusManaged
+			vol.ActionID = vol.ArrayID
+		} else {
+			vol.Status = model.StatusMonitored
+			vol.ActionID = ""
+		}
+	default:
+		log.Warn("unknown report state; dropping")
+		return nil
+	}
+	if _, err := w.volumes.Put(ctx, vol); err != nil {
+		return err
+	}
+	if rep.State != model.ReportSucceeded {
+		return nil
+	}
+	body, _ := json.Marshal(model.Refresh{Account: vol.Account, VolumeID: vol.ID, Region: vol.Region, RequestedAt: rt.Now(ctx)})
+	return queue.Send(ctx, model.DiscoveryRefresh, queue.Entry{Body: body})
+}
+
+// retire marks deleted the members of the arrays vol's new array replaced.
+func (w *StatusWriter) retire(ctx context.Context, vol model.Volume) error {
+	members, _, err := w.volumes.Find(ctx, store.Query{Where: []store.Cond{store.Eq("account", vol.Account), store.Eq("source_id", vol.ID)}, Limit: 1000})
+	if err != nil {
+		return err
+	}
+	for _, m := range members {
+		if m.Status != model.StatusMember || m.ArrayID == vol.ArrayID {
+			continue
+		}
+		m.Status = model.StatusDeleted
+		if _, err := w.volumes.Put(ctx, m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
